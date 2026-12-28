@@ -1,0 +1,31 @@
+[package]
+name = "rust-read"
+version = "0.1.0"
+edition = "2024"
+description = "Fast local PDF library and reader for Linux"
+license = "MIT"
+
+[lib]
+name = "rust_read"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rust-read"
+path = "src/main.rs"
+
+[dependencies]
+directories = "6"
+eframe = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+walkdir = "2.5"
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

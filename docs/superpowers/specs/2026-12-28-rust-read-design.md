@@ -207,7 +207,13 @@ Data flow:
 - Whether to show file size in MB/KB with one decimal.
 - Wording of empty/error states.
 
-## 10. Success check
+## 10. Builder calls after review
+
+- Zoom percentage is relative to the active layout's fit size. `Fit` and the `0` shortcut reset zoom to 100% (fit). Switching layout keeps the zoom factor; window resizing recomputes the fit base.
+- There is no file picker in v1. PDFs open from the scanned library, a CLI path argument, or drag-and-drop. No `last_dir` setting is kept.
+- Undo is a repeatable last-in-first-out stack over all strokes in the open document, including strokes loaded from a saved sidecar. Each undo saves the updated sidecar.
+
+## 11. Success check
 
 - Launching shows a macOS-inspired library window with detected PDFs.
 - A PDF opens; pages render; vertical and horizontal modes both work with page navigation and zoom.
