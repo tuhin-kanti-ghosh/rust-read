@@ -84,11 +84,11 @@ fn renders_page_with_requested_width_and_visible_ink() {
         page.height
     );
     assert_eq!(page.rgba.len(), (page.width * page.height * 4) as usize);
-    let opaque = page.rgba.chunks_exact(4).all(|px| px[3] == 255);
+    let (pixels, _) = page.rgba.as_chunks::<4>();
+    let opaque = pixels.iter().all(|px| px[3] == 255);
     assert!(opaque, "white background should make every pixel opaque");
-    let dark_pixels = page
-        .rgba
-        .chunks_exact(4)
+    let dark_pixels = pixels
+        .iter()
         .filter(|px| px[0] < 100 && px[1] < 100 && px[2] < 100)
         .count();
     assert!(
