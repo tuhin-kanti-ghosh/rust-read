@@ -108,6 +108,15 @@ impl RustReadApp {
         };
         if let Some(path) = initial_pdf {
             app.open_pdf(ctx, path);
+            if app.screenshot.is_some()
+                && let View::Reader(state) = &mut app.view
+            {
+                match std::env::var("RUST_READ_SCREENSHOT_VIEW").as_deref() {
+                    Ok("chapters") => state.toggle_chapters(ctx),
+                    Ok("fullscreen") => state.toggle_fullscreen(ctx),
+                    _ => {}
+                }
+            }
         }
         app
     }
@@ -143,6 +152,9 @@ impl RustReadApp {
     }
 
     fn open_pdf(&mut self, ctx: &Context, path: PathBuf) {
+        if matches!(&self.view,View::Reader(s) if s.fullscreen) {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
         let state = ReaderState::open(
             path.clone(),
             self.settings.layout,
@@ -158,6 +170,7 @@ impl RustReadApp {
         self.persist_settings();
         self.workers.open(path);
         self.gallery_ui.sort_open = false;
+        self.thumbnails.clear();
         self.view = View::Reader(Box::new(state));
         ctx.request_repaint();
     }
@@ -251,16 +264,18 @@ impl RustReadApp {
                 if !known {
                     return;
                 }
-                let image = ColorImage::from_rgba_unmultiplied(
-                    [rendered.width as usize, rendered.height as usize],
-                    &rendered.rgba,
-                );
-                let texture = ctx.load_texture(
-                    format!("thumb:{}", path.display()),
-                    image,
-                    TextureOptions::LINEAR,
-                );
-                self.thumbnails.insert(path.clone(), texture);
+                if matches!(self.view, View::Library) {
+                    let image = ColorImage::from_rgba_unmultiplied(
+                        [rendered.width as usize, rendered.height as usize],
+                        &rendered.rgba,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("thumb:{}", path.display()),
+                        image,
+                        TextureOptions::LINEAR,
+                    );
+                    self.thumbnails.insert(path.clone(), texture);
+                }
                 self.thumb_failed.remove(&path);
                 if let Some(count) = pages
                     && let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path)
@@ -334,6 +349,8 @@ impl RustReadApp {
             },
             &mut self.gallery_ui,
         );
+        self.thumbnails
+            .retain(|path, _| action.nearby_thumbnails.contains(path));
         if let Some(path) = action.open {
             self.open_pdf(ctx, path);
         }
@@ -349,6 +366,19 @@ impl RustReadApp {
         gallery_rect
     }
 
+    fn reader_keys(&mut self, ctx: &Context) {
+        if let View::Reader(state) = &mut self.view {
+            if ctx.input(|input| {
+                reader::key_pressed_once(input, egui::Key::F11)
+                    && !reader::key_pressed_once(input, egui::Key::Escape)
+            }) {
+                state.toggle_fullscreen(ctx);
+            }
+            if !state.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::F8)) {
+                state.toggle_chapters(ctx);
+            }
+        }
+    }
     fn show_reader(
         &mut self,
         ui: &mut Ui,
@@ -356,7 +386,17 @@ impl RustReadApp {
         body: Rect,
         content_ready: &mut Option<bool>,
     ) -> Rect {
-        let toolbar_rect = Rect::from_min_size(body.min, vec2(body.width(), TOOLBAR_H));
+        let toolbar_rect = Rect::from_min_size(
+            body.min,
+            vec2(
+                body.width(),
+                if matches!(&self.view,View::Reader(s) if s.fullscreen) {
+                    0.
+                } else {
+                    TOOLBAR_H
+                },
+            ),
+        );
         let canvas_rect = Rect::from_min_max(pos2(body.left(), toolbar_rect.bottom()), body.max);
         let outcome = {
             let state = match &mut self.view {
@@ -387,6 +427,9 @@ impl RustReadApp {
             self.set_status(error);
         }
         if outcome.back {
+            if matches!(&self.view, View::Reader(state) if state.fullscreen) {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
             self.view = View::Library;
             ctx.request_repaint();
         }
@@ -545,8 +588,15 @@ impl eframe::App for RustReadApp {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, background);
 
-        let title_rect = Rect::from_min_size(rect.min, vec2(rect.width(), TITLEBAR_H));
-        let title_action = {
+        self.reader_keys(&ctx);
+        let fullscreen = matches!(&self.view,View::Reader(s) if s.fullscreen);
+        let title_rect = Rect::from_min_size(
+            rect.min,
+            vec2(rect.width(), if fullscreen { 0. } else { TITLEBAR_H }),
+        );
+        let title_action = if fullscreen {
+            TitleBarAction::None
+        } else {
             let mut title_ui =
                 widgets::child_ui(ui, title_rect, Layout::top_down(egui::Align::Min));
             let reader_mode = matches!(self.view, View::Reader(_));
@@ -569,6 +619,16 @@ impl eframe::App for RustReadApp {
                 self.view = View::Library;
                 ctx.request_repaint();
             }
+            TitleBarAction::Chapters => {
+                if let View::Reader(s) = &mut self.view {
+                    s.toggle_chapters(&ctx);
+                }
+            }
+            TitleBarAction::Fullscreen => {
+                if let View::Reader(s) = &mut self.view {
+                    s.toggle_fullscreen(&ctx);
+                }
+            }
             TitleBarAction::CycleTheme => self.set_theme(&ctx, self.settings.theme.next()),
             TitleBarAction::None => {}
         }
@@ -588,7 +648,9 @@ impl eframe::App for RustReadApp {
         if hovering_files {
             paint_drop_overlay(&ctx, &self.palette, rect);
         }
-        self.edge_resize(ui, rect);
+        if !fullscreen {
+            self.edge_resize(ui, rect);
+        }
         self.screenshot_tick(&ctx, content_ready);
     }
 }
@@ -787,7 +849,13 @@ mod tests {
             let ctx = self.ctx.clone();
             let mut content_ready = None;
             let mut output = ctx.run_ui(input, |ui| {
-                let body = Rect::from_min_max(pos2(0.0, TITLEBAR_H), pos2(1280.0, 820.0));
+                app.reader_keys(&ctx);
+                let body_top = if matches!(&app.view, View::Reader(state) if state.fullscreen) {
+                    0.0
+                } else {
+                    TITLEBAR_H
+                };
+                let body = Rect::from_min_max(pos2(0.0, body_top), pos2(1280.0, 820.0));
                 if matches!(app.view, View::Library) {
                     app.show_library(ui, &ctx, body, &mut content_ready);
                 } else {
@@ -971,7 +1039,50 @@ mod tests {
         assert!((saved.zoom - 1.25).abs() < 1e-4);
         assert_eq!(saved.layout, LayoutMode::Vertical);
 
-        // Escape returns to the library.
+        harness.frame(&mut app, vec![key_event(Key::F8)]);
+        assert!(matches!(&app.view,View::Reader(s) if s.chapters.visible));
+        harness.frame(&mut app, vec![key_event(Key::F11)]);
+        assert!(matches!(&app.view,View::Reader(s) if s.fullscreen));
+        harness.frame(&mut app, vec![key_event(Key::Escape)]);
+        assert!(matches!(&app.view,View::Reader(s) if !s.fullscreen && s.chapters.visible));
+
+        // Holding Escape through the transition leaves the document open.
+        harness.frame(&mut app, vec![key_event(Key::Escape)]);
+        assert!(matches!(&app.view, View::Reader(s) if !s.fullscreen));
+        harness.frame(
+            &mut app,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+
+        // Only F11's initial press enters fullscreen, and the top-edge overlay exits it.
+        let f11 = || Event::Key {
+            key: Key::F11,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        harness.frame(&mut app, vec![f11(), key_event(Key::F11)]);
+        harness.frame(&mut app, vec![key_event(Key::F11), f11()]);
+        assert!(matches!(&app.view, View::Reader(s) if s.fullscreen));
+        let exit = pos2(640.0, 22.0);
+        let overlay = egui::LayerId::new(Order::Foreground, Id::unique("reader_fullscreen_exit"));
+        harness.frame(&mut app, vec![Event::PointerMoved(pos2(640.0, 60.0))]);
+        assert_ne!(ctx.layer_id_at(exit), Some(overlay));
+        for y in [2.0, 22.0, 22.0] {
+            harness.frame(&mut app, vec![Event::PointerMoved(pos2(640.0, y))]);
+        }
+        assert_eq!(ctx.layer_id_at(exit), Some(overlay));
+        click(&mut harness, &mut app, exit);
+        assert!(matches!(&app.view, View::Reader(s) if !s.fullscreen && s.chapters.visible));
+
+        // A fresh Escape in the normal reader returns to the library.
         harness.frame(&mut app, vec![key_event(Key::Escape)]);
         assert!(matches!(app.view, View::Library));
         harness.frame(&mut app, vec![]);

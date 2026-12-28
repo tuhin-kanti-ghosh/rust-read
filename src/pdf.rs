@@ -4,6 +4,7 @@ use std::ptr::{self, NonNull};
 
 const CAIRO_FORMAT_ARGB32: c_int = 0;
 const MAX_RENDER_WIDTH: u32 = 2400;
+const RASTER_BAND_HEIGHT: usize = 16_384;
 const MIN_RENDER_WIDTH: u32 = 32;
 
 #[repr(C)]
@@ -53,9 +54,13 @@ unsafe extern "C" {
     fn poppler_page_get_size(page: *mut PopplerPage, width: *mut c_double, height: *mut c_double);
     fn poppler_page_render(page: *mut PopplerPage, cairo: *mut Cairo);
 
-    fn cairo_image_surface_create(format: c_int, width: c_int, height: c_int) -> *mut CairoSurface;
-    fn cairo_image_surface_get_data(surface: *mut CairoSurface) -> *mut u8;
-    fn cairo_image_surface_get_stride(surface: *mut CairoSurface) -> c_int;
+    fn cairo_image_surface_create_for_data(
+        data: *mut u8,
+        format: c_int,
+        width: c_int,
+        height: c_int,
+        stride: c_int,
+    ) -> *mut CairoSurface;
     fn cairo_surface_flush(surface: *mut CairoSurface);
     fn cairo_surface_destroy(surface: *mut CairoSurface);
     fn cairo_surface_status(surface: *mut CairoSurface) -> c_int;
@@ -64,6 +69,7 @@ unsafe extern "C" {
     fn cairo_destroy(cr: *mut Cairo);
     fn cairo_set_source_rgb(cr: *mut Cairo, red: c_double, green: c_double, blue: c_double);
     fn cairo_paint(cr: *mut Cairo);
+    fn cairo_translate(cr: *mut Cairo, tx: c_double, ty: c_double);
     fn cairo_scale(cr: *mut Cairo, sx: c_double, sy: c_double);
 }
 
@@ -213,8 +219,25 @@ impl PdfDocument {
         page_index: usize,
         target_width_px: u32,
     ) -> Result<RenderedPage, String> {
+        self.render_bitmap(page_index, target_width_px, None)
+    }
+
+    pub(crate) fn render_thumbnail(
+        &self,
+        target_width_px: u32,
+        max_height: u32,
+    ) -> Result<RenderedPage, String> {
+        self.render_bitmap(0, target_width_px, Some(max_height))
+    }
+
+    fn render_bitmap(
+        &self,
+        page_index: usize,
+        target_width_px: u32,
+        max_height: Option<u32>,
+    ) -> Result<RenderedPage, String> {
         let page = self.page_guard(page_index)?;
-        let width_pt = {
+        let [width_pt, height_pt] = {
             let mut w = 0.0;
             let mut h = 0.0;
             // SAFETY: page handle alive; out-pointers are valid.
@@ -226,70 +249,90 @@ impl PdfDocument {
         };
 
         let target_width = target_width_px.clamp(MIN_RENDER_WIDTH, MAX_RENDER_WIDTH);
-        let scale = target_width as f64 / width_pt[0];
-        let pixel_width = target_width as c_int;
-        let pixel_height =
-            ((width_pt[1] * scale).round() as i64).clamp(1, MAX_RENDER_WIDTH as i64 * 4) as c_int;
-
-        // SAFETY: all cairo/poppler objects are checked and owned by guards.
-        unsafe {
-            let raw_surface =
-                cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pixel_width, pixel_height);
-            let surface = NonNull::new(raw_surface)
-                .ok_or_else(|| "could not allocate render surface".to_string())?;
-            let surface = SurfaceGuard(surface);
-            let status = cairo_surface_status(surface.0.as_ptr());
-            if status != 0 {
-                let msg = CStr::from_ptr(cairo_status_to_string(status))
-                    .to_string_lossy()
-                    .into_owned();
-                return Err(format!("could not allocate page bitmap: {msg}"));
-            }
-
-            let raw_cr = cairo_create(surface.0.as_ptr());
-            let cr = CairoGuard(
-                NonNull::new(raw_cr)
-                    .ok_or_else(|| "could not create render context".to_string())?,
-            );
-
-            // Paint an opaque white sheet so transparent PDFs stay readable.
-            cairo_set_source_rgb(cr.0.as_ptr(), 1.0, 1.0, 1.0);
-            cairo_paint(cr.0.as_ptr());
-            cairo_scale(cr.0.as_ptr(), scale, scale);
-            poppler_page_render(page.0.as_ptr(), cr.0.as_ptr());
-            drop(cr);
-
-            cairo_surface_flush(surface.0.as_ptr());
-            let data = cairo_image_surface_get_data(surface.0.as_ptr());
-            if data.is_null() {
-                return Err("render surface has no pixel data".to_string());
-            }
-            let stride = cairo_image_surface_get_stride(surface.0.as_ptr()) as usize;
-            let width = pixel_width as usize;
-            let height = pixel_height as usize;
-            let mut rgba = vec![0u8; width * height * 4];
-            for y in 0..height {
-                let row = data.add(y * stride) as *const u32;
-                let out_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
-                for x in 0..width {
-                    // Cairo ARGB32 stores 0xAARRGGBB in native-endian u32.
-                    let px = *row.add(x);
-                    let out = &mut out_row[x * 4..x * 4 + 4];
-                    out[0] = ((px >> 16) & 0xff) as u8;
-                    out[1] = ((px >> 8) & 0xff) as u8;
-                    out[2] = (px & 0xff) as u8;
-                    out[3] = 255;
-                }
-            }
-            drop(surface);
-
-            Ok(RenderedPage {
-                width: pixel_width as u32,
-                height: pixel_height as u32,
-                rgba,
-            })
+        let mut scale = f64::from(target_width) / width_pt;
+        if let Some(max_height) = max_height {
+            scale = scale.min(f64::from(max_height) / height_pt);
         }
+        let raster_height = (height_pt * scale).round().max(1.0);
+        if !scale.is_finite() || raster_height > f64::from(u32::MAX) {
+            return Err("page dimensions exceed the rasterizer's range".to_string());
+        }
+        let pixel_width = (width_pt * scale).round().max(1.0) as u32;
+        let pixel_height = raster_height as u32;
+        let stride = pixel_width as usize * 4;
+        let len = stride
+            .checked_mul(pixel_height as usize)
+            .ok_or_else(|| "page bitmap exceeds the addressable memory range".to_string())?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len)
+            .map_err(|error| format!("could not allocate page bitmap: {error}"))?;
+        rgba.resize(len, 0);
+        if !rgba.as_ptr().cast::<u32>().is_aligned() {
+            return Err("render buffer is not aligned for Cairo".to_string());
+        }
+
+        // Keep each Cairo surface within its coordinate range while preserving the full scale.
+        let rows_per_band = (pixel_height as usize).min(RASTER_BAND_HEIGHT);
+        for (band, pixels) in rgba.chunks_mut(rows_per_band * stride).enumerate() {
+            render_band(&page, pixels, stride, scale, band * rows_per_band)?;
+        }
+
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            // Cairo ARGB32 stores 0xAARRGGBB in a native-endian word.
+            let [_, red, green, blue] = u32::from_ne_bytes(*pixel).to_be_bytes();
+            *pixel = [red, green, blue, 255];
+        }
+        Ok(RenderedPage {
+            width: pixel_width,
+            height: pixel_height,
+            rgba,
+        })
     }
+}
+
+fn render_band(
+    page: &PageGuard,
+    pixels: &mut [u8],
+    stride: usize,
+    scale: f64,
+    first_row: usize,
+) -> Result<(), String> {
+    // SAFETY: the caller provides aligned four-byte pixels, with whole rows.
+    // The surface and its context are destroyed before the borrow ends.
+    unsafe {
+        let raw_surface = cairo_image_surface_create_for_data(
+            pixels.as_mut_ptr(),
+            CAIRO_FORMAT_ARGB32,
+            (stride / 4) as c_int,
+            (pixels.len() / stride) as c_int,
+            stride as c_int,
+        );
+        let surface = SurfaceGuard(
+            NonNull::new(raw_surface)
+                .ok_or_else(|| "could not allocate render surface".to_string())?,
+        );
+        let status = cairo_surface_status(surface.0.as_ptr());
+        if status != 0 {
+            let msg = CStr::from_ptr(cairo_status_to_string(status)).to_string_lossy();
+            return Err(format!("could not allocate page bitmap: {msg}"));
+        }
+
+        let cr = CairoGuard(
+            NonNull::new(cairo_create(surface.0.as_ptr()))
+                .ok_or_else(|| "could not create render context".to_string())?,
+        );
+
+        // Paint an opaque white sheet so transparent PDFs stay readable.
+        cairo_set_source_rgb(cr.0.as_ptr(), 1.0, 1.0, 1.0);
+        cairo_paint(cr.0.as_ptr());
+        cairo_translate(cr.0.as_ptr(), 0.0, -(first_row as f64));
+        cairo_scale(cr.0.as_ptr(), scale, scale);
+        poppler_page_render(page.0.as_ptr(), cr.0.as_ptr());
+        drop(cr);
+
+        cairo_surface_flush(surface.0.as_ptr());
+    }
+    Ok(())
 }
 
 pub fn render_file_page(
@@ -298,4 +341,74 @@ pub fn render_file_page(
     target_width_px: u32,
 ) -> Result<RenderedPage, String> {
     PdfDocument::open(path)?.render_page(page, target_width_px)
+}
+
+unsafe extern "C" {
+    fn rr_outline(
+        doc: *mut PopplerDocument,
+        emit: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int),
+        data: *mut c_void,
+    );
+    fn poppler_page_get_text(page: *mut PopplerPage) -> *mut c_char;
+}
+
+#[derive(Debug, Clone)]
+pub struct Chapter {
+    pub title: String,
+    pub page: usize,
+    pub depth: usize,
+    pub summary: String,
+}
+
+impl PdfDocument {
+    pub fn outline(&self) -> Vec<Chapter> {
+        unsafe extern "C" fn push(
+            data: *mut c_void,
+            title: *const c_char,
+            page: c_int,
+            depth: c_int,
+        ) {
+            // SAFETY: rr_outline calls synchronously with a live title and the supplied vector.
+            let (out, title) =
+                unsafe { (&mut *data.cast::<Vec<Chapter>>(), CStr::from_ptr(title)) };
+            let title = title
+                .to_string_lossy()
+                .trim()
+                .chars()
+                .take(240)
+                .collect::<String>();
+            if !title.is_empty() {
+                out.push(Chapter {
+                    title,
+                    page: page as usize,
+                    depth: depth as usize,
+                    summary: String::new(),
+                });
+            }
+        }
+        let mut entries: Vec<Chapter> = Vec::new();
+        // SAFETY: neither argument escapes the synchronous call.
+        unsafe {
+            rr_outline(
+                self.doc.0.as_ptr(),
+                push,
+                ptr::from_mut(&mut entries).cast(),
+            )
+        };
+        entries.retain(|e| e.page < self.page_count);
+        entries
+    }
+    pub fn text(&self, page: usize) -> Result<String, String> {
+        let page = self.page_guard(page)?;
+        // SAFETY: page stays alive and the returned UTF-8 allocation is freed exactly once.
+        unsafe {
+            let raw = poppler_page_get_text(page.0.as_ptr());
+            if raw.is_null() {
+                return Ok(String::new());
+            }
+            let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            g_free(raw.cast());
+            Ok(text)
+        }
+    }
 }

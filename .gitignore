@@ -1,2 +1,19 @@
 /target
 *.ppm
+
+# Local assistant workspaces and planning notes
+superpowers/
+.superpowers/
+.agents/
+.agentskills/
+.agent/
+.agents-skills/
+agentic-skills/
+.agentic-skills/
+.claude/
+.codex/
+.cursor/
+skills/
+.skills/
+AGENTS.md
+CLAUDE.md

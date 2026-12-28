@@ -42,6 +42,7 @@ pub struct GalleryAction {
     pub clear_filters: bool,
     pub ready: bool,
     pub shown: usize,
+    pub(crate) nearby_thumbnails: HashSet<PathBuf>,
 }
 
 pub fn show(
@@ -471,6 +472,12 @@ fn grid(
             for (row, row_entries) in entries.chunks(cols).enumerate() {
                 let row_top = GRID_TOP_PAD + row as f32 * (card_h + CARD_GAP);
                 let row_bottom = row_top + card_h;
+                let overscan = card_h + CARD_GAP;
+                if row_bottom > viewport.min.y - overscan && row_top < viewport.max.y + overscan {
+                    action
+                        .nearby_thumbnails
+                        .extend(row_entries.iter().map(|entry| entry.path.clone()));
+                }
                 if row_bottom <= viewport.min.y || row_top >= viewport.max.y {
                     continue;
                 }

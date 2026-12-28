@@ -338,7 +338,15 @@ fn reader_pointer_drawing_persists_and_undoes() {
     assert!(rig.state.draft.is_none());
     assert!(!rig.outcome.back);
     assert_eq!(rig.state.annotations.strokes.len(), 1);
-    rig.frame(release(start));
+    let mut events = release(start);
+    events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    rig.frame(events);
     rig.frame(vec![key(Key::Escape)]);
     assert!(rig.outcome.back);
 }
@@ -566,6 +574,41 @@ impl ToolbarLayout {
             undo: pos2(undo_left + undo_w * 0.5, cy),
         }
     }
+}
+
+#[test]
+fn reader_supports_precise_zoom_and_trackpad_gestures() {
+    let mut rig = ReaderRig::new("adjustable_zoom", LayoutMode::Vertical);
+    let percentage = pos2(70.0, toolbar_rect().center().y);
+    rig.click(percentage);
+    rig.frame(vec![]);
+    rig.frame(vec![Event::Text("137.5%".into())]);
+    rig.frame(vec![key(Key::Enter)]);
+    rig.frame(vec![]);
+    assert!((rig.state.zoom - 1.375).abs() < 1e-4);
+
+    let viewport = canvas_rect().center();
+    rig.frame(vec![Event::PointerMoved(viewport), Event::Zoom(1.1)]);
+    assert!((rig.state.zoom - 1.5125).abs() < 1e-4);
+    rig.frame(vec![Event::Zoom(1.0 / 1.1)]);
+    assert!((rig.state.zoom - 1.375).abs() < 1e-4);
+
+    let scroll = |modifiers| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -20.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers,
+    };
+    rig.frame(vec![scroll(Modifiers::NONE)]);
+    assert!((rig.state.zoom - 1.375).abs() < 1e-4);
+    rig.frame(vec![scroll(Modifiers::COMMAND)]);
+    assert!(rig.state.zoom < 1.375);
+
+    // A pinch over the toolbar should leave the page zoom alone.
+    let zoom = rig.state.zoom;
+    rig.frame(vec![Event::PointerMoved(percentage), Event::Zoom(1.2)]);
+    assert_eq!(rig.state.zoom, zoom);
 }
 
 #[test]
@@ -943,7 +986,7 @@ fn title_bar_frame(
 fn title_bar_reports_theme_cycle_back_and_ignores_title_click() {
     let mut harness = Harness::new();
     let pill_w = 10.0 + 14.0 + 6.0 + text_w(&harness.ctx, "Light", widgets::regular(12.5)) + 10.0;
-    let pill_center = pos2(SCREEN[0] - 12.0 - pill_w * 0.5, 20.0);
+    let pill_center = pos2(SCREEN[0] - 110.0 - pill_w * 0.5, 20.0);
     let light_props = TitleBarProps {
         title: "Rust-Read",
         reader: false,
@@ -974,7 +1017,18 @@ fn title_bar_reports_theme_cycle_back_and_ignores_title_click() {
         title_bar_frame(&mut harness, vec![], &reader_props),
         TitleBarAction::None
     );
-    let back = pos2(126.0, 20.0);
+    for (x, action) in [
+        (140., TitleBarAction::Chapters),
+        (245., TitleBarAction::Fullscreen),
+    ] {
+        let point = pos2(x, 20.);
+        title_bar_frame(&mut harness, press(point), &reader_props);
+        assert_eq!(
+            title_bar_frame(&mut harness, release(point), &reader_props),
+            action
+        );
+    }
+    let back = pos2(48.0, 20.0);
     assert_eq!(
         title_bar_frame(&mut harness, press(back), &reader_props),
         TitleBarAction::None

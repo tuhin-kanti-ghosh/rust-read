@@ -1,6 +1,5 @@
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Layout, Rect, Sense, Stroke, Ui, ViewportCommand,
-    pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Layout, Rect, Sense, Ui, ViewportCommand, pos2, vec2,
 };
 
 use crate::icons::{Icon, paint_icon};
@@ -12,6 +11,8 @@ pub enum TitleBarAction {
     None,
     Back,
     CycleTheme,
+    Fullscreen,
+    Chapters,
 }
 
 pub struct TitleBarProps<'a> {
@@ -43,11 +44,11 @@ pub fn show(ui: &mut Ui, pal: &Palette, props: &TitleBarProps<'_>) -> TitleBarAc
     let theme_label = props.theme.label();
     let pill_w = 10.0 + 14.0 + 6.0 + widgets::text_width(&painter, theme_label, &theme_font) + 10.0;
     let pill_rect = Rect::from_min_size(
-        pos2(rect.right() - 12.0 - pill_w, rect.center().y - 14.0),
+        pos2(rect.right() - 110.0 - pill_w, rect.center().y - 14.0),
         vec2(pill_w, 28.0),
     );
 
-    let drag_left = if props.reader { 174.0 } else { 92.0 };
+    let drag_left = if props.reader { 316.0 } else { 12.0 };
     let drag_rect = Rect::from_min_max(
         pos2(rect.left() + drag_left, rect.top()),
         pos2(
@@ -67,52 +68,80 @@ pub fn show(ui: &mut Ui, pal: &Palette, props: &TitleBarProps<'_>) -> TitleBarAc
         ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
     }
 
-    // Traffic-light window controls.
-    let colors = [pal.red, pal.yellow, pal.green];
-    let glyphs = [Icon::Close, Icon::Minus, Icon::Maximize];
-    let radius = 6.5;
-    for i in 0..3 {
-        let center = pos2(
-            rect.left() + 16.0 + radius + i as f32 * 20.0,
-            rect.center().y,
-        );
-        let hit = Rect::from_center_size(center, vec2(20.0, 26.0));
-        let response = ui.interact(
-            hit,
-            ui.scope_id().with(("traffic_light", i)),
-            Sense::click(),
-        );
-        painter.circle_filled(center, radius, colors[i]);
-        painter.circle_stroke(
-            center,
-            radius,
-            Stroke::new(0.7, Color32::from_black_alpha(28)),
-        );
+    for (i, (icon, label, cmd)) in [
+        (Icon::Minus, "Minimize", ViewportCommand::Minimized(true)),
+        (
+            Icon::Maximize,
+            if is_maximized { "Restore" } else { "Maximize" },
+            ViewportCommand::Maximized(!is_maximized),
+        ),
+        (Icon::Close, "Close", ViewportCommand::Close),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let center = pos2(rect.right() - 82.0 + i as f32 * 31.0, rect.center().y);
+        let hit = Rect::from_center_size(center, vec2(29., 28.));
+        let response = ui.interact(hit, ui.scope_id().with(("window", i)), Sense::click());
         if response.hovered() {
-            let glyph_rect = Rect::from_center_size(center, vec2(8.0, 8.0));
-            paint_icon(
-                &painter,
-                glyph_rect,
-                glyphs[i],
-                Color32::from_black_alpha(150),
-                1.3,
+            painter.rect_filled(
+                hit,
+                CornerRadius::same(6),
+                if i == 2 { pal.red } else { pal.hover },
             );
         }
-        let clicked = response.clicked();
-        let _ = response.on_hover_cursor(CursorIcon::PointingHand);
-        if clicked {
-            match i {
-                0 => ctx.send_viewport_cmd(ViewportCommand::Close),
-                1 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
-                _ => ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized)),
-            }
+        paint_icon(
+            &painter,
+            Rect::from_center_size(center, vec2(15., 15.)),
+            icon,
+            if i == 2 && response.hovered() {
+                Color32::WHITE
+            } else {
+                pal.text
+            },
+            1.6,
+        );
+        if response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(label)
+            .clicked()
+        {
+            ctx.send_viewport_cmd(cmd);
         }
     }
 
     // Back-to-library affordance in reader mode.
     if props.reader {
+        let mut tools = widgets::child_ui(
+            ui,
+            Rect::from_min_size(
+                pos2(rect.left() + 96., rect.center().y - 14.),
+                vec2(218., 28.),
+            ),
+            Layout::left_to_right(eframe::egui::Align::Center),
+        );
+        if widgets::pill_button(
+            &mut tools,
+            pal,
+            Icon::Book,
+            "Chapters",
+            "Toggle chapters (F8)",
+            false,
+        ) {
+            action = TitleBarAction::Chapters;
+        }
+        if widgets::pill_button(
+            &mut tools,
+            pal,
+            Icon::Maximize,
+            "Full screen",
+            "Read without controls (F11). Esc to exit.",
+            false,
+        ) {
+            action = TitleBarAction::Fullscreen;
+        }
         let back_rect = Rect::from_min_size(
-            pos2(rect.left() + 88.0, rect.center().y - 13.0),
+            pos2(rect.left() + 12.0, rect.center().y - 13.0),
             vec2(76.0, 26.0),
         );
         let back = ui.interact(back_rect, ui.scope_id().with("title_back"), Sense::click());
