@@ -1,6 +1,9 @@
 pub mod annotations;
+pub mod app;
 pub mod config;
+pub mod icons;
 pub mod library;
 pub mod pdf;
 pub mod theme;
+pub mod ui;
 pub mod workers;

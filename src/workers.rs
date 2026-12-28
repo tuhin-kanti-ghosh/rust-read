@@ -1,7 +1,5 @@
 use std::path::PathBuf;
-use std::sync::mpsc::{
-    self, Receiver, RecvTimeoutError, Sender, TryRecvError,
-};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
@@ -153,11 +151,7 @@ fn notify(ctx: &egui::Context, events_tx: &Sender<WorkerEvent>, event: WorkerEve
     ctx.request_repaint();
 }
 
-fn scan_worker(
-    ctx: egui::Context,
-    events_tx: Sender<WorkerEvent>,
-    scan_rx: Receiver<()>,
-) {
+fn scan_worker(ctx: egui::Context, events_tx: Sender<WorkerEvent>, scan_rx: Receiver<()>) {
     while scan_rx.recv().is_ok() {
         while scan_rx.try_recv().is_ok() {}
         let mut pdfs = Vec::new();
@@ -170,11 +164,7 @@ fn scan_worker(
     }
 }
 
-fn open_worker(
-    ctx: egui::Context,
-    events_tx: Sender<WorkerEvent>,
-    open_rx: Receiver<PathBuf>,
-) {
+fn open_worker(ctx: egui::Context, events_tx: Sender<WorkerEvent>, open_rx: Receiver<PathBuf>) {
     while let Ok(mut path) = open_rx.recv() {
         while let Ok(newer) = open_rx.try_recv() {
             path = newer;
@@ -194,15 +184,15 @@ fn open_worker(
             }
             Err(err) => Err(err),
         };
-        notify(&ctx, &events_tx, WorkerEvent::Opened(OpenResult { path, result }));
+        notify(
+            &ctx,
+            &events_tx,
+            WorkerEvent::Opened(OpenResult { path, result }),
+        );
     }
 }
 
-fn page_worker(
-    ctx: egui::Context,
-    events_tx: Sender<WorkerEvent>,
-    page_rx: Receiver<PageRequest>,
-) {
+fn page_worker(ctx: egui::Context, events_tx: Sender<WorkerEvent>, page_rx: Receiver<PageRequest>) {
     while let Ok(mut job) = page_rx.recv() {
         loop {
             match page_rx.try_recv() {
@@ -236,11 +226,7 @@ fn page_worker(
     }
 }
 
-fn thumb_worker(
-    ctx: egui::Context,
-    events_tx: Sender<WorkerEvent>,
-    thumb_rx: Receiver<PathBuf>,
-) {
+fn thumb_worker(ctx: egui::Context, events_tx: Sender<WorkerEvent>, thumb_rx: Receiver<PathBuf>) {
     while let Ok(mut path) = thumb_rx.recv() {
         loop {
             match thumb_rx.try_recv() {

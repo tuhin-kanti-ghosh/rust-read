@@ -10,10 +10,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn sample_pdf_path() -> PathBuf {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "rust-read-workers-{}-{id}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("rust-read-workers-{}-{id}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let content = "BT /F1 18 Tf 30 150 Td (Workers) Tj ET";
@@ -31,7 +28,9 @@ fn sample_pdf_path() -> PathBuf {
         pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
     }
     let xref_at = pdf.len();
-    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for offset in &offsets {
         pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
@@ -96,6 +95,9 @@ fn workers_open_render_page_and_thumbnail() {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    assert!(opened && page && thumb, "opened={opened} page={page} thumb={thumb}");
+    assert!(
+        opened && page && thumb,
+        "opened={opened} page={page} thumb={thumb}"
+    );
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
