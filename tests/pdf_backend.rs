@@ -20,13 +20,21 @@ fn temp_dir(name: &str) -> PathBuf {
 
 /// Build a tiny valid one-page PDF with text and a line, 200x300 pt.
 fn sample_pdf() -> Vec<u8> {
-    let content = "BT /F1 24 Tf 40 150 Td (Rust-Read) Tj ET\n0 0 0 RG 4 w 30 100 m 170 100 l S\n";
+    sample_pdf_with_height(300)
+}
+
+fn sample_pdf_with_height(height: u32) -> Vec<u8> {
+    let content =
+        "BT /F1 24 Tf 40 150 Td (Rust-Read) Tj ET\n0.8 0.1 0.2 RG 4 w 30 100 m 170 100 l S\n";
     let objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Dests << /start [3 0 R /Fit] >> >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 {height}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
         format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Outlines /First 7 0 R /Last 7 0 R /Count 2 >>".to_string(),
+        "<< /Title (Chapter One) /Parent 6 0 R /Dest [3 0 R /Fit] /First 8 0 R /Last 8 0 R /Count 1 >>".to_string(),
+        "<< /Title (Section A) /Parent 7 0 R /Dest /start >>".to_string(),
     ];
 
     let mut pdf = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
@@ -87,6 +95,12 @@ fn renders_page_with_requested_width_and_visible_ink() {
     let (pixels, _) = page.rgba.as_chunks::<4>();
     let opaque = pixels.iter().all(|px| px[3] == 255);
     assert!(opaque, "white background should make every pixel opaque");
+    assert!(
+        pixels
+            .iter()
+            .any(|[r, g, b, _]| *r > 175 && *g < 50 && *b < 70),
+        "the colored line should survive the conversion from Cairo to RGBA"
+    );
     let dark_pixels = pixels
         .iter()
         .filter(|px| px[0] < 100 && px[1] < 100 && px[2] < 100)
@@ -108,6 +122,25 @@ fn caps_rendered_width_and_keeps_aspect_ratio() {
         (page.height as i32 - 3600).abs() <= 1,
         "height {}",
         page.height
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tall_pages_keep_the_requested_resolution_without_cropping() {
+    let dir = temp_dir("tall");
+    let path = dir.join("tall.pdf");
+    fs::write(&path, sample_pdf_with_height(4000)).unwrap();
+    let page = render_file_page(&path, 0, 900).unwrap();
+    assert_eq!((page.width, page.height), (900, 18_000));
+    let line_start = (17_500 * page.width * 4) as usize;
+    assert!(
+        page.rgba[line_start..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|[r, g, b, _]| *r > 175 && *g < 50 && *b < 70),
+        "the line near the bottom of the page should remain visible"
     );
     let _ = fs::remove_dir_all(dir);
 }
@@ -136,4 +169,21 @@ fn handles_non_ascii_and_spaces_in_path() {
     assert_eq!(doc.page_count(), 1);
     assert!(doc.render_page(0, 100).is_ok());
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn extracts_nested_and_named_bookmarks_and_text() {
+    let dir = temp_dir("chapters");
+    let path = write_sample(&dir, "book.pdf");
+    let doc = PdfDocument::open(&path).unwrap();
+    let entries = doc.outline();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.title.as_str(), e.page, e.depth))
+            .collect::<Vec<_>>(),
+        vec![("Chapter One", 0, 0), ("Section A", 0, 1)]
+    );
+    assert!(doc.text(0).unwrap().contains("Rust-Read"));
+    assert!(doc.text(1).is_err());
 }

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     Align, Align2, Color32, Context, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Margin,
-    Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureId, TextureOptions, Ui,
-    Vec2, pos2, vec2,
+    Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2,
+    vec2,
 };
 use eframe::egui::{ColorImage, epaint::PathStroke};
 
@@ -23,6 +23,7 @@ pub const MIN_ZOOM: f32 = 0.4;
 pub const MAX_ZOOM: f32 = 3.0;
 pub const ZOOM_STEP: f32 = 1.25;
 pub const MAX_CACHED_PAGES: usize = 12;
+const PAGE_CACHE_BYTES: usize = 12 * 1024 * 1024;
 pub const DEFAULT_ANNOTATION_COLOR: [u8; 3] = [196, 85, 45];
 
 const SWATCHES: [([u8; 3], &str); 4] = [
@@ -45,14 +46,117 @@ pub struct PageKey {
     pub target_width: u32,
 }
 
+struct PageTile {
+    texture: TextureHandle,
+    page_rect: Rect,
+    texture_uv: Rect,
+}
+
 pub struct CachedPage {
-    pub texture: TextureHandle,
+    tiles: Vec<PageTile>,
     pub width: u32,
     pub height: u32,
     pub last_used: u64,
 }
 
+impl CachedPage {
+    fn upload(ctx: &Context, name: &str, rendered: RenderedPage, last_used: u64) -> Self {
+        let width = rendered.width as usize;
+        let height = rendered.height as usize;
+        let max_side = ctx.input(|input| input.max_texture_side);
+        let bleed = usize::from(max_side > 2);
+        let step = max_side - 2 * bleed;
+        let tile_width = if width <= max_side { width } else { step };
+        let tile_height = if height <= max_side { height } else { step };
+        let mut tiles = Vec::new();
+        for y in (0..height).step_by(tile_height) {
+            for x in (0..width).step_by(tile_width) {
+                let right = (x + tile_width).min(width);
+                let bottom = (y + tile_height).min(height);
+                // Include the neighboring pixels so linear filtering continues across tile edges.
+                let left_px = x.saturating_sub(bleed);
+                let top_px = y.saturating_sub(bleed);
+                let right_px = (right + bleed).min(width);
+                let bottom_px = (bottom + bleed).min(height);
+                let image_width = right_px - left_px;
+                let image_height = bottom_px - top_px;
+                let size = [image_width, image_height];
+                let image =
+                    if image_width == width {
+                        ColorImage::from_rgba_unmultiplied(
+                            size,
+                            &rendered.rgba[top_px * width * 4..bottom_px * width * 4],
+                        )
+                    } else {
+                        let mut colors = Vec::with_capacity(image_width * image_height);
+                        for row in top_px..bottom_px {
+                            let start = (row * width + left_px) * 4;
+                            let end = start + image_width * 4;
+                            colors.extend(
+                                rendered.rgba[start..end].as_chunks::<4>().0.iter().map(
+                                    |&[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a),
+                                ),
+                            );
+                        }
+                        ColorImage::new(size, colors)
+                    };
+                let page_rect = Rect::from_min_max(
+                    pos2(x as f32 / width as f32, y as f32 / height as f32),
+                    pos2(right as f32 / width as f32, bottom as f32 / height as f32),
+                );
+                let texture_uv = Rect::from_min_max(
+                    pos2(
+                        (x - left_px) as f32 / image_width as f32,
+                        (y - top_px) as f32 / image_height as f32,
+                    ),
+                    pos2(
+                        (right - left_px) as f32 / image_width as f32,
+                        (bottom - top_px) as f32 / image_height as f32,
+                    ),
+                );
+                let texture =
+                    ctx.load_texture(format!("{name}:{x}:{y}"), image, TextureOptions::LINEAR);
+                tiles.push(PageTile {
+                    texture,
+                    page_rect,
+                    texture_uv,
+                });
+            }
+        }
+        Self {
+            tiles,
+            width: rendered.width,
+            height: rendered.height,
+            last_used,
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        self.tiles.iter().map(|tile| tile.texture.byte_size()).sum()
+    }
+
+    fn paint(&self, painter: &eframe::egui::Painter, rect: Rect) {
+        for tile in &self.tiles {
+            let tile_rect = Rect::from_min_max(
+                rect.lerp_inside(tile.page_rect.min.to_vec2()),
+                rect.lerp_inside(tile.page_rect.max.to_vec2()),
+            );
+            if painter.clip_rect().intersects(tile_rect) {
+                painter.image(
+                    tile.texture.id(),
+                    tile_rect,
+                    tile.texture_uv,
+                    Color32::WHITE,
+                );
+            }
+        }
+    }
+}
+
 pub struct ReaderState {
+    pub fullscreen: bool,
+    fullscreen_exit_visible: bool,
+    pub(crate) chapters: super::chapters::Chapters,
     pub path: PathBuf,
     pub title: String,
     pub info: Option<PdfInfo>,
@@ -60,6 +164,7 @@ pub struct ReaderState {
     pub page: usize,
     pub layout: LayoutMode,
     pub zoom: f32,
+    zoom_before_change: Option<f32>,
     pub textures: HashMap<PageKey, CachedPage>,
     pub pending: HashSet<PageKey>,
     pub render_errors: HashMap<PageKey, String>,
@@ -147,6 +252,9 @@ impl ReaderState {
             .unwrap_or_else(|| "Document".to_string());
         let annotations = load_annotations(data_dir, &path);
         Self {
+            fullscreen: false,
+            fullscreen_exit_visible: false,
+            chapters: Default::default(),
             path,
             title,
             info: None,
@@ -154,6 +262,7 @@ impl ReaderState {
             page: 0,
             layout,
             zoom: clamp_zoom(zoom),
+            zoom_before_change: None,
             textures: HashMap::new(),
             pending: HashSet::new(),
             render_errors: HashMap::new(),
@@ -172,6 +281,20 @@ impl ReaderState {
             page_offsets: Vec::new(),
             visible_pages: HashSet::new(),
         }
+    }
+
+    pub fn toggle_fullscreen(&mut self, ctx: &Context) {
+        self.fullscreen = !self.fullscreen;
+        self.fullscreen_exit_visible = false;
+        self.show_jump = false;
+        self.scroll_to_page = Some(self.page);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Fullscreen(self.fullscreen));
+        ctx.request_repaint();
+    }
+    pub fn toggle_chapters(&mut self, ctx: &Context) {
+        self.chapters.visible = !self.chapters.visible;
+        self.scroll_to_page = Some(self.page);
+        ctx.request_repaint();
     }
 
     pub fn page_count(&self) -> usize {
@@ -288,25 +411,10 @@ impl ReaderState {
         }
         match result {
             Ok(rendered) => {
-                let image = ColorImage::from_rgba_unmultiplied(
-                    [rendered.width as usize, rendered.height as usize],
-                    &rendered.rgba,
-                );
-                let texture = ctx.load_texture(
-                    format!("page:{}:{}:{}", self.path.display(), page, target_width),
-                    image,
-                    TextureOptions::LINEAR,
-                );
                 self.use_counter = self.use_counter.wrapping_add(1);
-                self.textures.insert(
-                    key.clone(),
-                    CachedPage {
-                        texture,
-                        width: rendered.width,
-                        height: rendered.height,
-                        last_used: self.use_counter,
-                    },
-                );
+                let name = format!("page:{}:{}:{}", self.path.display(), page, target_width);
+                let cached = CachedPage::upload(ctx, &name, rendered, self.use_counter);
+                self.textures.insert(key.clone(), cached);
                 self.render_errors.remove(&key);
                 self.evict();
             }
@@ -328,24 +436,20 @@ impl ReaderState {
     }
 
     fn evict(&mut self) {
-        while self.textures.len() > MAX_CACHED_PAGES {
-            let pick = self
+        let mut bytes: usize = self.textures.values().map(CachedPage::byte_size).sum();
+        while bytes > PAGE_CACHE_BYTES || self.textures.len() > MAX_CACHED_PAGES {
+            let Some(key) = self
                 .textures
                 .iter()
                 .filter(|(key, _)| !self.is_protected(key))
                 .min_by_key(|(_, cached)| cached.last_used)
                 .map(|(key, _)| key.clone())
-                .or_else(|| {
-                    self.textures
-                        .iter()
-                        .min_by_key(|(_, cached)| cached.last_used)
-                        .map(|(key, _)| key.clone())
-                });
-            match pick {
-                Some(key) => {
-                    self.textures.remove(&key);
-                }
-                None => break,
+            else {
+                // Visible pages still need their textures at the current zoom.
+                break;
+            };
+            if let Some(cached) = self.textures.remove(&key) {
+                bytes -= cached.byte_size();
             }
         }
     }
@@ -404,29 +508,32 @@ fn step_page(state: &mut ReaderState, delta: isize) {
     }
 }
 
-fn multiply_zoom(state: &mut ReaderState, factor: f32) {
-    let next = clamp_zoom(state.zoom * factor);
+fn set_zoom(state: &mut ReaderState, zoom: f32) {
+    if !zoom.is_finite() {
+        return;
+    }
+    let next = clamp_zoom(zoom);
     if (next - state.zoom).abs() > f32::EPSILON {
-        state.zoom = next;
         if state.layout == LayoutMode::Vertical {
-            state.scroll_to_page = Some(state.page);
+            state.zoom_before_change.get_or_insert(state.zoom);
         }
+        state.zoom = next;
     }
 }
 
+fn multiply_zoom(state: &mut ReaderState, factor: f32) {
+    set_zoom(state, state.zoom * factor);
+}
+
 fn reset_zoom(state: &mut ReaderState) {
-    if (state.zoom - 1.0).abs() > f32::EPSILON {
-        state.zoom = 1.0;
-        if state.layout == LayoutMode::Vertical {
-            state.scroll_to_page = Some(state.page);
-        }
-    }
+    set_zoom(state, 1.0);
 }
 
 fn set_layout(state: &mut ReaderState, layout: LayoutMode) {
     if state.layout == layout {
         return;
     }
+    state.zoom_before_change = None;
     state.layout = layout;
     state.draft = None;
     state.h_reset_scroll = true;
@@ -453,8 +560,47 @@ pub fn show(
     canvas_rect: Rect,
 ) -> ReaderOutcome {
     let mut outcome = ReaderOutcome::default();
-    handle_shortcuts(ctx, state, canvas_rect, data_dir, &mut outcome);
-    show_toolbar(ui, ctx, pal, state, data_dir, toolbar_rect, &mut outcome);
+    let editing_text = ctx.text_edit_focused();
+    let mut canvas_rect = canvas_rect;
+    if !state.fullscreen {
+        show_toolbar(ui, ctx, pal, state, data_dir, toolbar_rect, &mut outcome);
+        if state.chapters.visible && state.info.is_some() {
+            let mut side = canvas_rect;
+            side.min.x = side.max.x - (side.width() * 0.29).clamp(265., 380.);
+            canvas_rect.max.x = side.min.x;
+            if let Some(page) = state.chapters.show(ui, side, pal, &state.path, state.page) {
+                go_to_page(state, page);
+            }
+            if !state.chapters.visible {
+                state.scroll_to_page = Some(state.page);
+                canvas_rect.max.x = side.max.x;
+            }
+        }
+    }
+    handle_shortcuts(
+        ctx,
+        state,
+        canvas_rect,
+        data_dir,
+        &mut outcome,
+        editing_text || ctx.text_edit_focused(),
+    );
+    if state.info.is_some() && !ctx.text_edit_focused() {
+        let factor = ctx.input(|input| {
+            if input
+                .pointer
+                .hover_pos()
+                .is_some_and(|pos| canvas_rect.contains(pos))
+            {
+                input.zoom_delta()
+            } else {
+                1.0
+            }
+        });
+        if factor.is_finite() && factor > 0.0 {
+            multiply_zoom(state, factor);
+        }
+    }
     let clip = ui.clip_rect().intersect(canvas_rect);
     let mut canvas_ui = widgets::child_ui(ui, canvas_rect, Layout::top_down(Align::Min));
     canvas_ui.set_clip_rect(clip);
@@ -468,7 +614,63 @@ pub fn show(
         canvas_rect,
         &mut outcome,
     );
+    if state.fullscreen {
+        show_fullscreen_exit(ctx, pal, state, canvas_rect, ui.painter());
+    }
     outcome
+}
+
+fn show_fullscreen_exit(
+    ctx: &Context,
+    pal: &Palette,
+    state: &mut ReaderState,
+    rect: Rect,
+    painter: &eframe::egui::Painter,
+) {
+    let label = "Exit full screen";
+    let width = widgets::pill_button_width(painter, label);
+    let button = Rect::from_min_size(
+        pos2(rect.center().x - width * 0.5, rect.top() + 8.0),
+        vec2(width, 28.0),
+    );
+    let top_edge = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 12.0));
+    let keep_open = Rect::from_min_max(
+        pos2(button.left() - 8.0, rect.top()),
+        button.right_bottom() + vec2(8.0, 8.0),
+    );
+    state.fullscreen_exit_visible = ctx.input(|input| {
+        input.pointer.hover_pos().is_some_and(|pos| {
+            top_edge.contains(pos) || (state.fullscreen_exit_visible && keep_open.contains(pos))
+        })
+    });
+    if state.fullscreen_exit_visible
+        && eframe::egui::Area::new(Id::unique("reader_fullscreen_exit"))
+            .order(Order::Foreground)
+            .fixed_pos(button.min)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                widgets::pill_button(
+                    ui,
+                    pal,
+                    Icon::Maximize,
+                    label,
+                    "Exit full screen (Esc)",
+                    false,
+                )
+            })
+            .inner
+    {
+        state.toggle_fullscreen(ctx);
+    }
+}
+
+pub(crate) fn key_pressed_once(input: &eframe::egui::InputState, key: Key) -> bool {
+    input.events.iter().any(|event| {
+        matches!(event,
+            eframe::egui::Event::Key { key: event_key, pressed: true, repeat: false, .. }
+            if *event_key == key
+        )
+    })
 }
 
 fn handle_shortcuts(
@@ -477,8 +679,8 @@ fn handle_shortcuts(
     canvas_rect: Rect,
     data_dir: &Path,
     outcome: &mut ReaderOutcome,
+    text_focused: bool,
 ) {
-    let text_focused = ctx.text_edit_focused();
     let (
         escape,
         left,
@@ -494,7 +696,7 @@ fn handle_shortcuts(
         plain,
     ) = ctx.input(|i| {
         (
-            i.key_pressed(Key::Escape),
+            key_pressed_once(i, Key::Escape),
             i.key_pressed(Key::ArrowLeft),
             i.key_pressed(Key::ArrowRight),
             i.key_pressed(Key::PageUp),
@@ -509,6 +711,10 @@ fn handle_shortcuts(
         )
     });
 
+    if escape && state.fullscreen {
+        state.toggle_fullscreen(ctx);
+        return;
+    }
     if escape {
         if state.draft.take().is_some() {
             return;
@@ -804,13 +1010,26 @@ fn show_toolbar(
     ) {
         multiply_zoom(state, 1.0 / ZOOM_STEP);
     }
-    painter.text(
-        pct_center,
-        Align2::CENTER_CENTER,
-        format!("{}%", (state.zoom * 100.0).round() as i32),
-        widgets::mono(12.5),
-        if has_doc { pal.text } else { pal.muted },
-    );
+    let mut percent = f64::from(state.zoom) * 100.0;
+    let percent_rect = Rect::from_center_size(pct_center, vec2(44.0, 26.0));
+    let mut percent_ui = widgets::child_ui(ui, percent_rect, Layout::top_down(Align::Center));
+    percent_ui.add_enabled_ui(has_doc, |ui| {
+        let response = ui
+            .put(
+                percent_rect,
+                eframe::egui::DragValue::new(&mut percent)
+                    .range(f64::from(MIN_ZOOM * 100.0)..=f64::from(MAX_ZOOM * 100.0))
+                    .max_decimals(1)
+                    .speed(0.5)
+                    .suffix("%")
+                    .update_while_editing(false)
+                    .custom_parser(|text| text.trim().trim_end_matches('%').trim().parse().ok()),
+            )
+            .on_hover_text("Zoom. Click to type a percentage or drag to adjust.");
+        if response.changed() {
+            set_zoom(state, (percent / 100.0) as f32);
+        }
+    });
     if toolbar_icon_button(
         ui,
         pal,
@@ -1118,6 +1337,8 @@ fn show_vertical(
     }
     let total_h = y - PAGE_GAP + BOTTOM_PAD;
     state.required_widths = widths.clone();
+    let previous_page_top = state.page_offsets.get(state.page).copied();
+    let old_zoom = state.zoom_before_change.take();
     state.page_offsets = offsets.clone();
     state.prune_pending();
     state.visible_pages.clear();
@@ -1129,6 +1350,14 @@ fn show_vertical(
                 .map(|o| (o - 10.0).max(0.0))
                 .unwrap_or(0.0),
         )
+    } else if let (Some(old_zoom), Some(old_top), Some(&new_top)) =
+        (old_zoom, previous_page_top, offsets.get(state.page))
+    {
+        // Keep the same part of the page in the middle of the viewport.
+        let middle = rect.height() * 0.5;
+        let local_y = state.last_scroll_y + middle - old_top;
+        let offset = new_top + local_y * (state.zoom / old_zoom) - middle;
+        Some(offset.clamp(0.0, (total_h - rect.height()).max(0.0)))
     } else if let Some(delta) = state.scroll_by.take() {
         let max_scroll = (total_h - rect.height()).max(0.0);
         Some((state.last_scroll_y + delta).clamp(0.0, max_scroll))
@@ -1139,7 +1368,11 @@ fn show_vertical(
     let mut scroll = eframe::egui::ScrollArea::vertical()
         .id_salt("reader_vertical")
         .auto_shrink([false, false])
-        .scroll_bar_visibility(eframe::egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
+        .scroll_bar_visibility(if state.fullscreen {
+            eframe::egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        } else {
+            eframe::egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        });
     if let Some(offset) = requested_offset {
         scroll = scroll.vertical_scroll_offset(offset);
     }
@@ -1158,7 +1391,8 @@ fn show_vertical(
             }
             visible.push(page);
         }
-        state.visible_pages = visible.iter().copied().collect();
+        state.visible_pages.extend(visible.iter().copied());
+        state.evict();
 
         for &page in &visible {
             if let Some(key) = state.target_key(page) {
@@ -1183,7 +1417,7 @@ fn show_vertical(
             let Some(key) = state.target_key(page) else {
                 continue;
             };
-            let tex = state.textures.get(&key).map(|cached| cached.texture.id());
+            let tex = state.textures.get(&key);
             let error = state.render_errors.get(&key).map(String::as_str);
             if tex.is_none() && error.is_none() {
                 all_ready = false;
@@ -1208,7 +1442,9 @@ fn show_vertical(
         .min(n - 1);
     }
     outcome.ready = output.inner;
-    show_pager(ctx, pal, rect, state);
+    if !state.fullscreen {
+        show_pager(ctx, pal, rect, state);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1249,6 +1485,7 @@ fn show_horizontal(
     state.prune_pending();
     state.visible_pages.clear();
     state.visible_pages.insert(page);
+    state.evict();
 
     if let Some(key) = state.target_key(page) {
         if state.textures.contains_key(&key) {
@@ -1263,7 +1500,11 @@ fn show_horizontal(
     let mut scroll = eframe::egui::ScrollArea::both()
         .id_salt("reader_horizontal")
         .auto_shrink([false, false])
-        .scroll_bar_visibility(eframe::egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
+        .scroll_bar_visibility(if state.fullscreen {
+            eframe::egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        } else {
+            eframe::egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        });
     if reset_scroll {
         scroll = scroll.scroll_offset(Vec2::ZERO);
     }
@@ -1280,7 +1521,7 @@ fn show_horizontal(
         let Some(key) = state.target_key(page) else {
             return false;
         };
-        let tex = state.textures.get(&key).map(|cached| cached.texture.id());
+        let tex = state.textures.get(&key);
         let error = state.render_errors.get(&key).map(String::as_str);
         let ready = tex.is_some() || error.is_some();
         paint_page(&painter, page_rect, pal, tex, error, page, state);
@@ -1289,6 +1530,9 @@ fn show_horizontal(
     });
     outcome.ready = output.inner;
 
+    if state.fullscreen {
+        return;
+    }
     // Floating previous/next affordances for horizontal paging.
     let arrow_y = rect.top() + (rect.height() - 18.0) * 0.5;
     let left_center = pos2(rect.left() + 34.0, arrow_y);
@@ -1564,7 +1808,7 @@ fn paint_page(
     painter: &eframe::egui::Painter,
     rect: Rect,
     pal: &Palette,
-    texture: Option<TextureId>,
+    texture: Option<&CachedPage>,
     error: Option<&str>,
     page: usize,
     state: &ReaderState,
@@ -1573,13 +1817,20 @@ fn paint_page(
     painter.rect_filled(rect, CornerRadius::same(3), Color32::WHITE);
     let content = painter.with_clip_rect(rect);
 
+    // Scale the previous image of this page while its new zoom level renders.
+    let texture = texture.or_else(|| {
+        if error.is_some() {
+            return None;
+        }
+        state
+            .textures
+            .iter()
+            .filter(|(key, _)| key.page == page && key.path == state.path)
+            .max_by_key(|(key, _)| key.target_width)
+            .map(|(_, cached)| cached)
+    });
     if let Some(texture) = texture {
-        content.image(
-            texture,
-            rect,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        texture.paint(&content, rect);
     } else if let Some(error) = error {
         let bg = if pal.dark_mode {
             Color32::from_rgb(0x2B, 0x23, 0x23)
@@ -1764,6 +2015,71 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn large_page_upload_splits_at_the_texture_limit_without_downsampling() {
+        let ctx = Context::default();
+        ctx.begin_pass(eframe::egui::RawInput {
+            max_texture_side: Some(1024),
+            ..Default::default()
+        });
+        let page = CachedPage::upload(
+            &ctx,
+            "large-page",
+            RenderedPage {
+                width: 1100,
+                height: 1100,
+                rgba: vec![255; 1100 * 1100 * 4],
+            },
+            0,
+        );
+
+        assert_eq!([page.width, page.height], [1100, 1100]);
+        assert_eq!(page.tiles.len(), 4);
+        assert_eq!(page.tiles[0].texture.resolution(), [1023, 1023]);
+        assert_eq!(page.tiles[3].texture.resolution(), [79, 79]);
+        assert_eq!(page.tiles[0].page_rect.min, Pos2::ZERO);
+        assert_eq!(page.tiles[3].page_rect.max, pos2(1.0, 1.0));
+        assert_eq!(
+            page.tiles[0].page_rect.right(),
+            page.tiles[1].page_rect.left()
+        );
+        assert_eq!(
+            page.tiles[0].page_rect.bottom(),
+            page.tiles[2].page_rect.top()
+        );
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn page_cache_evicts_offscreen_textures_by_bytes_before_count() {
+        let dir = temp_dir("texture-cache");
+        let path = dir.join("sample.pdf");
+        let mut reader = ReaderState::open(path.clone(), LayoutMode::Vertical, 1.0, &dir);
+        reader.required_widths = vec![1200; 3];
+        reader.visible_pages.insert(0);
+        let ctx = Context::default();
+
+        for page in 0..3 {
+            reader.handle_page_rendered(
+                &ctx,
+                path.clone(),
+                page,
+                1200,
+                Ok(RenderedPage {
+                    width: 1200,
+                    height: 1200,
+                    rgba: vec![255; 1200 * 1200 * 4],
+                }),
+            );
+        }
+
+        assert!(reader.textures.contains_key(&reader.target_key(0).unwrap()));
+        assert!(!reader.textures.contains_key(&reader.target_key(1).unwrap()));
+        assert!(reader.textures.contains_key(&reader.target_key(2).unwrap()));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

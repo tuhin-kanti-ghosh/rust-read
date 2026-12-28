@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use eframe::egui;
@@ -55,12 +55,27 @@ struct PageRequest {
     target_width: u32,
 }
 
+struct PdfRequests {
+    open: Sender<PathBuf>,
+    page: Sender<PageRequest>,
+    thumb: Sender<PathBuf>,
+}
+
 pub struct Workers {
     events_rx: Receiver<WorkerEvent>,
     scan_tx: Sender<()>,
-    open_tx: Sender<PathBuf>,
-    page_tx: Sender<PageRequest>,
-    thumb_tx: Sender<PathBuf>,
+    pdf_requests: Option<PdfRequests>,
+    pdf_threads: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        // Let in-progress Poppler calls finish before the process unloads native libraries.
+        drop(self.pdf_requests.take());
+        for thread in self.pdf_threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Workers {
@@ -79,30 +94,30 @@ impl Workers {
                 .spawn(move || scan_worker(ctx, events_tx, scan_rx))
                 .expect("spawn scan worker");
         }
-        {
+        let open_thread = {
             let ctx = ctx.clone();
             let events_tx = events_tx.clone();
             thread::Builder::new()
                 .name("rust-read-open".into())
                 .spawn(move || open_worker(ctx, events_tx, open_rx))
-                .expect("spawn open worker");
-        }
-        {
+                .expect("spawn open worker")
+        };
+        let page_thread = {
             let ctx = ctx.clone();
             let events_tx = events_tx.clone();
             thread::Builder::new()
                 .name("rust-read-pages".into())
                 .spawn(move || page_worker(ctx, events_tx, page_rx))
-                .expect("spawn page worker");
-        }
-        {
+                .expect("spawn page worker")
+        };
+        let thumb_thread = {
             let ctx = ctx.clone();
             let events_tx = events_tx.clone();
             thread::Builder::new()
                 .name("rust-read-thumbs".into())
                 .spawn(move || thumb_worker(ctx, events_tx, thumb_rx))
-                .expect("spawn thumbnail worker");
-        }
+                .expect("spawn thumbnail worker")
+        };
 
         if initial_scan {
             let _ = scan_tx.send(());
@@ -111,9 +126,12 @@ impl Workers {
         Self {
             events_rx,
             scan_tx,
-            open_tx,
-            page_tx,
-            thumb_tx,
+            pdf_requests: Some(PdfRequests {
+                open: open_tx,
+                page: page_tx,
+                thumb: thumb_tx,
+            }),
+            pdf_threads: vec![open_thread, page_thread, thumb_thread],
         }
     }
 
@@ -122,11 +140,11 @@ impl Workers {
     }
 
     pub fn open(&self, path: PathBuf) {
-        let _ = self.open_tx.send(path);
+        let _ = self.pdf_requests.as_ref().unwrap().open.send(path);
     }
 
     pub fn render_page(&self, path: PathBuf, page: usize, target_width: u32) {
-        let _ = self.page_tx.send(PageRequest {
+        let _ = self.pdf_requests.as_ref().unwrap().page.send(PageRequest {
             path,
             page,
             target_width,
@@ -134,7 +152,7 @@ impl Workers {
     }
 
     pub fn render_thumb(&self, path: PathBuf) {
-        let _ = self.thumb_tx.send(path);
+        let _ = self.pdf_requests.as_ref().unwrap().thumb.send(path);
     }
 
     pub fn try_recv(&self) -> Result<WorkerEvent, TryRecvError> {
@@ -166,8 +184,12 @@ fn scan_worker(ctx: egui::Context, events_tx: Sender<WorkerEvent>, scan_rx: Rece
 
 fn open_worker(ctx: egui::Context, events_tx: Sender<WorkerEvent>, open_rx: Receiver<PathBuf>) {
     while let Ok(mut path) = open_rx.recv() {
-        while let Ok(newer) = open_rx.try_recv() {
-            path = newer;
+        loop {
+            match open_rx.try_recv() {
+                Ok(newer) => path = newer,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
         }
         let result = match PdfDocument::open(&path) {
             Ok(doc) => {
@@ -243,7 +265,8 @@ fn thumb_worker(ctx: egui::Context, events_tx: Sender<WorkerEvent>, thumb_rx: Re
             if pages == 0 {
                 return Err("document has no pages".to_string());
             }
-            doc.render_page(0, THUMB_WIDTH).map(|page| (pages, page))
+            doc.render_thumbnail(THUMB_WIDTH, 2 * THUMB_WIDTH)
+                .map(|page| (pages, page))
         });
         let (pages, result) = match rendered {
             Ok((pages, page)) => (Some(pages), Ok(page)),

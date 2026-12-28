@@ -1,0 +1,73 @@
+name: Native desktop builds
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the native PDF backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libpoppler-glib-dev libcairo2-dev
+      - name: Test, build, and package
+        run: |
+          cargo test --locked --release
+          cargo build --locked --release
+          package_dir="$RUNNER_TEMP/rust-read-linux-x64"
+          mkdir -p "$package_dir"
+          install -m755 target/release/rust-read "$package_dir/rust-read"
+          install -m755 packaging/linux/install.sh "$package_dir/install.sh"
+          install -m644 packaging/icons/rust-read.png "$package_dir/rust-read.png"
+          tar -czf rust-read-linux-x64.tar.gz -C "$RUNNER_TEMP" rust-read-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-read-linux-x64
+          path: rust-read-linux-x64.tar.gz
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the native PDF backend
+        run: brew install poppler cairo glib pkgconf
+      - name: Test and build
+        run: |
+          pkg-config --modversion poppler-glib
+          cargo test --locked
+          cargo build --locked --release
+          package_dir="$RUNNER_TEMP/rust-read-macos"
+          ./packaging/macos/bundle.sh target/release/rust-read "$package_dir/Rust Read.app"
+          tar -czf rust-read-macos.tar.gz -C "$package_dir" "Rust Read.app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-read-macos
+          path: rust-read-macos.tar.gz
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-poppler
+            mingw-w64-ucrt-x86_64-cairo
+            mingw-w64-ucrt-x86_64-glib2
+      - name: Test and build
+        shell: msys2 {0}
+        run: |
+          set -e
+          pkg-config --modversion poppler-glib
+          cargo test --locked
+          cargo build --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-read-windows-x64
+          path: target/release/rust-read.exe

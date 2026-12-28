@@ -1,3 +1,4 @@
+mod chapters;
 pub mod gallery;
 pub mod reader;
 pub mod sidebar;
